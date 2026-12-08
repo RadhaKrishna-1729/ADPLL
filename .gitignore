@@ -1,0 +1,24 @@
+# Vivado / xsim outputs
+*.cache/
+*.runs/
+*.sim/
+*.hw/
+*.gen/
+*.ip_user_files/
+.Xil/
+xsim.dir/
+*.jou
+*.log
+*.str
+*.pb
+*.wdb
+
+# Simulation dumps (large; regenerate with the testbench)
+*.vcd
+adpll_system_data.csv
+dco_periods.txt
+dsm_output.txt
+
+# Python
+__pycache__/
+*.pyc
