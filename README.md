@@ -30,6 +30,7 @@ Phase-frequency detector + time-to-digital converter · adder-only PI loop filte
    - [Digitally controlled oscillator (DCO)](#4-digitally-controlled-oscillator-dco)
    - [Programmable frequency divider](#5-programmable-frequency-divider)
    - [Fractional-N: MASH 1-1-1 ΔΣ modulator](#6-fractional-n-mash-1-1-1-δσ-modulator)
+   - [Clock-domain-crossing async FIFO](#7-clock-domain-crossing-async-fifo)
 5. [Results](#results)
 6. [Optimizations](#optimizations)
 7. [Bonus features](#bonus-features)
@@ -50,6 +51,7 @@ Phase-frequency detector + time-to-digital converter · adder-only PI loop filte
 | 📏 **1024-cell delay-line TDC** turning PFD pulse width into a digital phase error (50 ps/LSB measured in the slides) |
 | 🔁 **511-stage ring oscillator** whose loop length is selected by a 16-bit digital control word: no analog tuning voltage |
 | 〰️ **3rd-order MASH 1-1-1** noise shaping (60 dB/decade) for fractional-N synthesis with far fewer spurs than a 1st-order accumulator |
+| 🔀 **Clock-domain-crossing FIFO** (256 × 8, Gray-code pointers, 2-flop synchronizers) moves data between the 10/100 MHz reference domain and the GHz DCO domain, and stays blocked until the PLL reports lock |
 | ⚡ **Synthesized for Kintex-7**: timing met (WNS +5.92 ns), estimated power cut from **0.169 W → 0.099 W** after optimization |
 
 ---
@@ -101,9 +103,14 @@ flowchart LR
     FRAC(["fracN (11-bit)"]) --> MASH
     DIV -- "clk_fdbck ≈ 10 MHz" --> PFD
     DIV -. "clocks" .-> MASH
+    subgraph CDC["Clock-domain crossing"]
+        FIFO["Async FIFO 256×8<br/>Gray pointers + 2-FF sync<br/>gated by lock"]
+    end
+    REF -. "wclk" .-> FIFO
+    DCO -. "rclk" .-> FIFO
 ```
 
-Top level: [`rtl/top/top_module.v`](rtl/top/top_module.v). The PFD, TDC and PI controller are grouped in [`Par_1_and_PIC.v`](rtl/top/Par_1_and_PIC.v).
+Top level: [`rtl/top/top_module.v`](rtl/top/top_module.v). The PFD, TDC and PI controller are grouped in [`Par_1_and_PIC.v`](rtl/top/Par_1_and_PIC.v). The async FIFO ([`rtl/cdc_fifo/`](rtl/cdc_fifo/)) is a separate block placed alongside the ADPLL to carry data between the two clock domains.
 
 ---
 
@@ -227,6 +234,37 @@ This pushes quantization noise to high offset frequencies (**3rd-order shaping, 
 |---|---|
 | <img src="docs/images/spectrum_first_order_accumulator.png"/> | <img src="docs/images/spectrum_mash111.png"/> |
 
+### 7. Clock-domain-crossing async FIFO
+
+> [`rtl/cdc_fifo/`](rtl/cdc_fifo/): [`fifo1.v`](rtl/cdc_fifo/fifo1.v) (top) · [`fifo_mem.v`](rtl/cdc_fifo/fifo_mem.v) · [`wptr_full.v`](rtl/cdc_fifo/wptr_full.v) · [`rptr_empty.v`](rtl/cdc_fifo/rptr_empty.v) · [`sync_w2r.v`](rtl/cdc_fifo/sync_w2r.v) · [`sync_r2w.v`](rtl/cdc_fifo/sync_r2w.v)
+
+The ADPLL creates a second, much faster clock domain. Data produced at the reference rate can't simply be sampled by `clk_adpll` (or the other way round) without risking metastability. The FIFO is the safe bridge between them.
+
+| Design choice | Why |
+|---|---|
+| **Dual-port RAM, 256 × 8 bit** (`ASIZE = 8`, `DSIZE = 8`) | The write port is clocked only by `wclk` and the read address is used only in the `rclk` domain, so neither side touches the other's logic |
+| **Gray-coded pointers** (n+1 bits, binary internally for addressing) | Only one bit changes per increment, so a pointer sampled mid-transition is off by at most one: never a wild value |
+| **2-flop synchronizers** (`sync_w2r`, `sync_r2w`) | Each pointer crosses into the other domain through two flip-flops before it is compared, giving metastability time to resolve |
+| **Full** = next write Gray pointer equals synced read pointer with its top 2 bits inverted · **Empty** = next read Gray pointer equals synced write pointer | Flags are computed in their own domain and registered. They are *pessimistic*: the FIFO may look full or empty for a couple of cycles longer than it is, but never overflows or underflows |
+| **`lock` input gates `winc` and `rinc`** | Nothing is written or read until the ADPLL reports lock, so no data is clocked by an unsettled DCO |
+
+**Verified in both directions** (testbenches in [`sim/fifo/`](sim/fifo/)):
+
+| Testbench | Write clock | Read clock |
+|---|---|---|
+| [`tb_fifo_fast_write_slow_read.v`](sim/fifo/tb_fifo_fast_write_slow_read.v) | 2 GHz (DCO side) | 100 MHz |
+| [`tb_fifo_slow_write_fast_read.v`](sim/fifo/tb_fifo_slow_write_fast_read.v) | 100 MHz | 2 GHz (DCO side); reads automatically whenever not empty |
+
+**With the ADPLL:** below, writes on `clk_ref` and reads on `clk_adpll` stay idle until `locked_out` rises (about 610 ns). Then data streams through and `rempty` drops.
+
+<p align="center"><img src="docs/images/async_fifo_waveform_write.png" width="70%" alt="FIFO enabled after ADPLL lock"/></p>
+
+<details>
+<summary><b>FIFO schematic and read-side waveform</b></summary>
+<img src="docs/images/async_fifo_schematic.png" width="100%"/>
+<img src="docs/images/async_fifo_waveform.png" width="70%"/>
+</details>
+
 ---
 
 ## Results
@@ -301,7 +339,7 @@ This pushes quantization noise to high offset frequencies (**3rd-order shaping, 
 
 | Bonus | Idea | Where |
 |---|---|---|
-| **1. Clock-domain crossing via async FIFO** | Dual-port RAM FIFO (256 B), write side on `clk_ref` and read side on the DCO clock. Gray-coded pointers pass through 2-flop synchronizers to generate full and empty flags (Cummings-style) | Slides 30–32. *RTL not included in this repository* |
+| **1. Clock-domain crossing via async FIFO** | 256 × 8 dual-port FIFO, write on the reference clock and read on the DCO clock, Gray-coded pointers through 2-flop synchronizers, enabled only after lock | [`rtl/cdc_fifo/`](rtl/cdc_fifo/), see [section 7](#7-clock-domain-crossing-async-fifo) |
 | **2. Lock detector + adaptive "gear-shifting" loop filter** | Declares lock after the TDC phase error stays below a threshold (500 LSB in this build; module default 4) for 64 consecutive comparisons. Before lock, the PI uses high gains (wide bandwidth, fast acquisition); after lock it switches to low gains (narrow bandwidth, low jitter) | [`variants/lock_detector_gear_shift/`](variants/lock_detector_gear_shift/), see [`lock.v`](variants/lock_detector_gear_shift/rtl/lock.v) and `gear_shifting` in [`PIC.v`](variants/lock_detector_gear_shift/rtl/PIC.v) |
 | **3. Dynamic integer-N divider + MASH 1-1-1** | Divide by any N > 1 with balanced duty cycle; fractional-N via 3rd-order ΔΣ | Main design: [`freqDivIntN.v`](rtl/divider/freqDivIntN.v), [`fracacc.v`](rtl/sigma_delta/fracacc.v) |
 
@@ -309,11 +347,6 @@ This pushes quantization noise to high offset frequencies (**3rd-order shaping, 
   <img src="docs/images/lock_detector_gear_shift.png" width="55%" alt="Gear shifting: phase error, DWC and frequency vs time"/>
 </p>
 
-<details>
-<summary><b>Async FIFO figures (from the slides)</b></summary>
-<img src="docs/images/async_fifo_schematic.png" width="100%"/>
-<img src="docs/images/async_fifo_waveform.png" width="70%"/>
-</details>
 
 ---
 
@@ -328,8 +361,10 @@ ADPLL/
 │   ├── dco/                     ring_osc.v (LUT1 inverter chain) · hard_inverter.v
 │   ├── divider/                 freqDivIntN.v (programmable ÷N) · freq_div.v (fixed ÷20)
 │   ├── sigma_delta/             fracacc.v: MASH 1-1-1 and 1st-order accumulators
+│   ├── cdc_fifo/                Async FIFO: fifo1 (top), dual-port RAM, Gray pointers, 2-FF syncs
 │   └── common/                  ripple-carry full adder, muxes, sign detectors
 ├── sim/                         Testbenches (top-level, PFD, PFD+TDC, PFD+TDC+PI, multiplier)
+│   ├── fifo/                    FIFO testbenches: fast→slow and slow→fast clock domains
 │   └── waveforms/               Vivado waveform configurations (.wcfg)
 ├── constraints/adpll.xdc        Clocks (10 MHz ref, 200 MHz DCO, ÷20 feedback), loop-breaking, CDC
 ├── variants/
@@ -357,6 +392,10 @@ ADPLL/
 
 > To change the output frequency, edit `N` (integer part) and `fracN` (fractional part, /2048) in `top_module.v`.
 
+### Async FIFO simulation
+
+Add `rtl/cdc_fifo/*.v` and **one** of the testbenches in `sim/fifo/` (both declare a module named `tb_fifo1`), set top to `tb_fifo1` and run. Both testbenches leave the FIFO's `lock` port unconnected. Connect it to `1'b1` (standalone test) or to the ADPLL's `LOCK_ACHIEVED`, otherwise the gated enables stay unknown and nothing is written.
+
 ### Analysis
 
 ```bash
@@ -380,6 +419,7 @@ The code is kept exactly as submitted. A few things to know when reusing it:
 - In the main build, `not_gate.v` uses 150 ps per inverter (300 ps per TDC cell). The 50 ps/LSB measurement in the slides comes from the earlier 25 ps-gate TDC, which is kept in `variants/lock_detector_gear_shift/`.
 - Some code comments are from earlier iterations: the gain comments in `PIC.v` (actual values: Kp = 1.75, Ki = 0.75), "2 GHz" in `ring_osc.v` (200 MHz in the current configuration), and the "100 MHz" clock comment in the top testbench (it generates 10 MHz).
 - `sim/tb_part_1.v` and `sim/tb_part_1_phase_sweep.v` were written for an earlier `Part_1` that exposed `up`/`down` ports and a 12-bit TDC output; update the port list to reuse them. Both declare a module named `Part_1_tb`, so add only one at a time. `sim/tb_pic.v` is kept for reference with its tests commented out.
+- `rtl/cdc_fifo/fifo1.v` has a `lock` input that both FIFO testbenches predate; to run them, add `.lock(1'b1)` to the `fifo1` instance. The top module that instantiates the ADPLL and FIFO together (shown in the waveform above) is not part of this snapshot.
 - The ring-oscillator DCO depends on gate delays. Its frequency on a real FPGA depends on placement, voltage and temperature, so the absolute frequencies above are simulation results.
 
 ---
